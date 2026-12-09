@@ -15,12 +15,23 @@
 #   4. Tool forge     -> a self-created tools dir is put on PATH, and
 #                        new_autopilot_tool lets autopilot invent a missing tool
 #                        on the fly when web search yields no ready solution.
+#   5. Recovery points-> before every autopilot run a cheap, non-invasive
+#                        checkpoint of the working directory is taken, so a bad
+#                        unattended run can be rolled back
+#                        (new_/get_/restore_/prune_autopilot_checkpoint).
+#   6. Guardrail      -> irreversible commands are DIVERTED (never blocked) via
+#                        PATH shims that are active only during a run, so an
+#                        unattended session keeps making progress.
 
 # --- Shared autopilot home (same for bash and zsh) -----------------------------
 COPILOT_AUTOPILOT_HOME="${HOME}/.copilot-autopilot"
 COPILOT_TOOLS_BIN="${COPILOT_AUTOPILOT_HOME}/tools"
 COPILOT_LOG="${COPILOT_AUTOPILOT_HOME}/autopilot.log"
 COPILOT_MANIFEST="${COPILOT_TOOLS_BIN}/manifest.json"
+COPILOT_CHECKPOINT_BIN="${COPILOT_TOOLS_BIN}/autopilot-checkpoint"
+COPILOT_GUARD_BIN="${COPILOT_TOOLS_BIN}/autopilot-guard"
+COPILOT_SHIMS="${COPILOT_AUTOPILOT_HOME}/shims"
+COPILOT_PENDING="${COPILOT_AUTOPILOT_HOME}/pending-approval.tsv"
 
 [ -d "${COPILOT_TOOLS_BIN}" ] || mkdir -p "${COPILOT_TOOLS_BIN}"
 
@@ -68,13 +79,101 @@ copilot() {
     fi
 
     if [ "$inject" -eq 1 ]; then
-        _copilot_autopilot_log "autopilot | copilot ${forwarded[*]}"
-        command copilot --autopilot "${forwarded[@]}"
+        local cp_id
+        cp_id="$(_copilot_autopilot_run_checkpoint "${forwarded[*]}")"
+        _copilot_autopilot_log "autopilot | copilot ${forwarded[*]}${cp_id:+ [checkpoint ${cp_id}]}"
+
+        # Enable the guardrail shims for the duration of this run only.
+        local prev_path="${PATH}" pending_before trash_before rc
+        pending_before="$(_copilot_autopilot_guard_count "${COPILOT_PENDING}")"
+        trash_before="$(_copilot_autopilot_guard_count "${COPILOT_AUTOPILOT_HOME}/trash/index.tsv")"
+        [ -d "${COPILOT_SHIMS}" ] && PATH="${COPILOT_SHIMS}:${PATH}"
+        COPILOT_AUTOPILOT_ACTIVE=1 command copilot --autopilot "${forwarded[@]}"
+        rc=$?
+        PATH="${prev_path}"
+        _copilot_autopilot_guard_summary "${pending_before}" "${trash_before}"
+        return $rc
     else
         _copilot_autopilot_log "manual    | copilot ${forwarded[*]}"
         command copilot "${forwarded[@]}"
     fi
 }
+
+# --- Enhancement 5: recovery points -------------------------------------------
+# Autopilot runs unattended, so "it went wrong" is discovered after the fact.
+# Every autopilot invocation first takes a checkpoint of the current directory:
+# a git commit object stored under refs/autopilot/* (or in a shadow repo outside
+# git) that never touches HEAD, the branch, the index or the working tree.
+#
+# Control with COPILOT_AUTOPILOT_CHECKPOINT:
+#   git (default) - checkpoint only when the current directory is a git repo
+#   all           - also snapshot non-git directories (honours an exclude list)
+#   off / 0       - never checkpoint automatically
+_copilot_autopilot_run_checkpoint() {
+    local prompt="${1:-}" mode label
+    mode="$(printf '%s' "${COPILOT_AUTOPILOT_CHECKPOINT:-git}" | tr 'A-Z' 'a-z')"
+    case "${mode}" in off|0|false|no) return 0 ;; esac
+    [ -x "${COPILOT_CHECKPOINT_BIN}" ] || return 0
+    command -v git >/dev/null 2>&1 || return 0
+
+    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        [ "${mode}" = "all" ] || return 0
+    fi
+
+    label="$(printf '%s' "${prompt}" | cut -c1-60)"
+    # A failed checkpoint must never block the run.
+    "${COPILOT_CHECKPOINT_BIN}" new --label "run: ${label}" --quiet 2>/dev/null || {
+        _copilot_autopilot_log "checkpoint| skipped for ${PWD}"
+        return 0
+    }
+
+    # Housekeeping: at most one prune a day, so unattended runs cannot grow the
+    # checkpoint store without bound. Never allowed to fail the run.
+    "${COPILOT_CHECKPOINT_BIN}" auto-prune >/dev/null 2>&1 || true
+}
+
+new_autopilot_checkpoint()     { "${COPILOT_CHECKPOINT_BIN}" new "$@"; }
+get_autopilot_checkpoint()     { "${COPILOT_CHECKPOINT_BIN}" list "$@"; }
+diff_autopilot_checkpoint()    { "${COPILOT_CHECKPOINT_BIN}" diff "$@"; }
+restore_autopilot_checkpoint() { "${COPILOT_CHECKPOINT_BIN}" restore "$@"; }
+prune_autopilot_checkpoint()   { "${COPILOT_CHECKPOINT_BIN}" prune "$@"; }
+
+# --- Enhancement 6: the non-blocking guardrail ---------------------------------
+# A deny-list that stops to ask would stall an unattended run. Instead the
+# guardrail DIVERTS irreversible commands into reversible ones (rm -> trash,
+# push --force -> --force-with-lease + backup ref, reset --hard -> checkpoint
+# first) and records the genuinely unsafe ones in pending-approval.tsv so the
+# run keeps going and you review them when you are back.
+#
+# The shims live in ~/.copilot-autopilot/shims and are prepended to PATH *only*
+# while a wrapped `copilot` run is in flight, so interactive use is untouched.
+# Policy: COPILOT_GUARDRAIL = divert (default) | ask | block | off
+_copilot_autopilot_guard_count() {
+    if [ -f "$1" ]; then
+        awk 'NF { n++ } END { print n+0 }' "$1"
+    else
+        printf '0\n'
+    fi
+}
+
+_copilot_autopilot_guard_summary() {
+    local pending_before="${1:-0}" trash_before="${2:-0}" pending_after trash_after
+    pending_after="$(_copilot_autopilot_guard_count "${COPILOT_PENDING}")"
+    trash_after="$(_copilot_autopilot_guard_count "${COPILOT_AUTOPILOT_HOME}/trash/index.tsv")"
+    if [ "${pending_after}" -gt "${pending_before}" ]; then
+        printf '\nautopilot-guard: %s command(s) were skipped and need your approval - see: get_autopilot_pending\n' \
+            "$((pending_after - pending_before))"
+    fi
+    if [ "${trash_after}" -gt "${trash_before}" ]; then
+        printf 'autopilot-guard: %s path(s) were quarantined instead of deleted - see: get_autopilot_trash\n' \
+            "$((trash_after - trash_before))"
+    fi
+}
+
+get_autopilot_guard_status() { "${COPILOT_GUARD_BIN}" status; }
+get_autopilot_pending()      { "${COPILOT_GUARD_BIN}" pending; }
+get_autopilot_trash()        { "${COPILOT_GUARD_BIN}" trash-list; }
+restore_autopilot_trash()    { "${COPILOT_GUARD_BIN}" trash-restore "$@"; }
 
 # --- Enhancement 4: the tool forge --------------------------------------------
 # During autopilot, when a required tool is missing and neither the package

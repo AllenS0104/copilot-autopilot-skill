@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# Remove the Copilot CLI autopilot wrapper block from the bash and zsh rc files.
+# Remove Copilot, Claude Code and editor blocks from the bash and zsh rc files.
 #
 # Works on Ubuntu/Linux and macOS.
 set -eu
 
 MARKERS='# >>> copilot-autopilot-default >>>|# <<< copilot-autopilot-default <<<
+# >>> claude-autopilot-default >>>|# <<< claude-autopilot-default <<<
 # >>> copilot-autopilot-editors >>>|# <<< copilot-autopilot-editors <<<'
 
-TARGETS="${HOME}/.bashrc ${HOME}/.zshrc"
-
-for rc in ${TARGETS}; do
+for rc in "${HOME}/.bashrc" "${HOME}/.zshrc"; do
     [ -f "${rc}" ] || continue
     removed_any=0
     printf '%s\n' "${MARKERS}" | { while IFS='|' read -r begin_marker end_marker; do
@@ -37,4 +36,5 @@ for rc in ${TARGETS}; do
 done
 
 echo
-echo "Done. The ~/.copilot-autopilot/ folder (logs, forged tools) was left intact."
+echo "Done. The ~/.copilot-autopilot/ folder (logs, forged tools, checkpoints) was left intact."
+echo "To drop the recovery points too:  autopilot-checkpoint prune --keep 0 --days 0"

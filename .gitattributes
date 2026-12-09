@@ -4,3 +4,7 @@
 
 # PowerShell assets keep CRLF for Windows.
 *.ps1   text eol=crlf
+
+# Shim templates: the POSIX ones must be LF, the cmd ones CRLF.
+assets/shims/*.tmpl       text eol=lf
+assets/shims/*.cmd.tmpl   text eol=crlf

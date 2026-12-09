@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Remove the Copilot CLI autopilot wrapper block from both PowerShell profiles.
+    Remove Copilot, Claude Code and editor wrapper blocks from both PowerShell profiles.
 #>
 [CmdletBinding()]
 param()
@@ -9,6 +9,7 @@ param()
 $ErrorActionPreference = 'Stop'
 
 $patterns = @(
+    ([regex]::Escape('# >>> claude-autopilot-default >>>') + '.*?' + [regex]::Escape('# <<< claude-autopilot-default <<<')),
     ([regex]::Escape('# >>> copilot-autopilot-default >>>') + '.*?' + [regex]::Escape('# <<< copilot-autopilot-default <<<')),
     ([regex]::Escape('# >>> copilot-autopilot-editors >>>') + '.*?' + [regex]::Escape('# <<< copilot-autopilot-editors <<<'))
 )
@@ -38,4 +39,5 @@ foreach ($profilePath in $targets) {
     }
 }
 
-Write-Host "`nDone. The ~/.copilot-autopilot/ folder (logs, forged tools) was left intact." -ForegroundColor Cyan
+Write-Host "`nDone. The ~/.copilot-autopilot/ folder (logs, forged tools, checkpoints) was left intact." -ForegroundColor Cyan
+Write-Host "To drop the recovery points too:  autopilot-checkpoint prune -Keep 0 -Days 0" -ForegroundColor DarkGray
